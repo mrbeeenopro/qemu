@@ -4,96 +4,234 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
-NC='\033[0m' 
-USE_CLOUDFLARE=true
+NC='\033[0m'
+USE_CLOUDFLARE="${USE_CLOUDFLARE:-true}"
 
 echo -e "${GREEN}[+] Initializing environment...${NC}"
 
-cd /home/container
+cd /home/container || exit 1
 export TMPDIR=/home/container/tmp
-mkdir -p $TMPDIR
+mkdir -p "$TMPDIR"
 
-VNC_PORT=5901
+VNC_PORT="${VNC_PORT:-5901}"
+MONITOR_PORT="${MONITOR_PORT:-45454}"
+CMD_MONITOR_PORT="${CMD_MONITOR_PORT:-45455}"
 
 echo -e "${GREEN}[+] Network Configuration:${NC}"
-echo -e " ↳ QEMU VNC : ${YELLOW}1 → 5901${NC}"
-echo -e " ↳ noVNC Web: ${YELLOW}$SERVER_PORT${NC}"
+echo -e " ↳ QEMU VNC : ${YELLOW}1 → ${VNC_PORT}${NC}"
+echo -e " ↳ noVNC Web: ${YELLOW}${SERVER_PORT}${NC}"
+echo -e " ↳ Control  : ${YELLOW}127.0.0.1:${MONITOR_PORT}${NC}"
+echo -e " ↳ Console  : ${YELLOW}127.0.0.1:${CMD_MONITOR_PORT} (QEMU HMP)${NC}"
 
 echo -e "${GREEN}[+] Starting noVNC in the background...${NC}"
-cd /opt/novnc
+cd /opt/novnc || exit 1
 
 ./utils/websockify/run \
   --web /opt/novnc \
   localhost:6080 \
-  localhost:${VNC_PORT} > /dev/null 2>&1 &
+  "localhost:${VNC_PORT}" > /dev/null 2>&1 < /dev/null &
 
 if [ "$USE_CLOUDFLARE" = "true" ]; then
     echo -e "${CYAN}[+] Starting TryCloudflare Tunnel...${NC}"
-    cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /home/container/cloudflare.log 2>&1 &
-    
-    sleep 10
-    CF_URL=$(grep -o 'https://[-0-9a-z]*\.trycloudflare.com' /home/container/cloudflare.log)
+    rm -f /home/container/cloudflare.log
+    cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /home/container/cloudflare.log 2>&1 < /dev/null &
+
+    CF_URL=""
+    for _ in $(seq 1 30); do
+        CF_URL=$(grep -oE 'https://[-0-9a-z]+\.trycloudflare\.com' /home/container/cloudflare.log 2>/dev/null | head -n 1 || true)
+        [ -n "$CF_URL" ] && break
+        if grep -qE "status 429|429:" /home/container/cloudflare.log 2>/dev/null; then
+            break
+        fi
+        sleep 0.5
+    done
     echo -e "${YELLOW}--------------------------------------------------${NC}"
-    echo -e "${GREEN}your web Tunnel is live!${NC}"
-    echo -e "${CYAN}URL: ${CF_URL}${NC}"
+    if [ -n "$CF_URL" ]; then
+        echo -e "${GREEN}your web Tunnel is live!${NC}"
+        echo -e "${CYAN}URL: ${CF_URL}${NC}"
+    else
+        echo -e "${YELLOW}[!] TryCloudflare Tunnel URL unavailable right now (check /home/container/cloudflare.log).${NC}"
+    fi
     echo -e "${YELLOW}--------------------------------------------------${NC}"
 fi
 
-sleep 2
-cd /home/container
+sleep 1
+cd /home/container || exit 1
 echo -e "${GREEN}[+] Preparing QEMU Startup...${NC}"
 
 export FORWARD_PORTS="${FORWARD_PORTS//\$\{SERVER_PORT\}/$SERVER_PORT}"
 export FORWARD_PORTS="${FORWARD_PORTS//\$SERVER_PORT/$SERVER_PORT}"
-MODIFIED_STARTUP="${STARTUP//\{\{SERVER_PORT\}\}/$SERVER_PORT}"
-MODIFIED_STARTUP=$(echo -e ${STARTUP} | sed -e 's/{{/${/g' -e 's/}}/}/g')
 
-MONITOR_PORT=45454
+MODIFIED_STARTUP=$(printf '%s\n' "${STARTUP}" | sed -e 's/{{/${/g' -e 's/}}/}/g')
+
+# Strip `< qemu_cmd.txt` and `-monitor stdio` so serial port stays view-only and QEMU commands go cleanly to TCP monitor.
+MODIFIED_STARTUP=$(printf '%s\n' "${MODIFIED_STARTUP}" | sed -E "s/[[:space:]]*<[[:space:]]*[\"']?(\.\/)?qemu_cmd\.txt[\"']?//g; s/[[:space:]]*-monitor[[:space:]]+stdio//g")
+
+# Map unix monitor socket (if present) to control TCP monitor.
 MODIFIED_STARTUP="${MODIFIED_STARTUP//-monitor unix:qemu-monitor.sock,server,nowait/-monitor tcp:127.0.0.1:${MONITOR_PORT},server,nowait}"
 
-if [[ ! "$MODIFIED_STARTUP" =~ "-monitor" ]]; then
+if [[ ! "$MODIFIED_STARTUP" =~ 127\.0\.0\.1:${MONITOR_PORT} ]]; then
     MODIFIED_STARTUP="${MODIFIED_STARTUP} -monitor tcp:127.0.0.1:${MONITOR_PORT},server,nowait"
 fi
+
+if [[ ! "$MODIFIED_STARTUP" =~ 127\.0\.0\.1:${CMD_MONITOR_PORT} ]]; then
+    MODIFIED_STARTUP="${MODIFIED_STARTUP} -monitor tcp:127.0.0.1:${CMD_MONITOR_PORT},server,nowait"
+fi
+
+SERIAL_PORT="${SERIAL_PORT:-53211}"
+if [[ "$MODIFIED_STARTUP" =~ -serial[[:space:]]+tcp:[^[:space:]]*:([0-9]+) ]]; then
+    SERIAL_PORT="${BASH_REMATCH[1]}"
+elif [[ ! "$MODIFIED_STARTUP" =~ (^|[[:space:]])-serial([[:space:]]|$) ]]; then
+    MODIFIED_STARTUP="${MODIFIED_STARTUP} -serial tcp:127.0.0.1:${SERIAL_PORT},server,nowait"
+fi
+
+# Exec into QEMU in the final subshell stage so QEMU_PID tracks qemu-system-* directly.
+MODIFIED_STARTUP=$(printf '%s\n' "${MODIFIED_STARTUP}" | sed -E 's/(^|&&[[:space:]]*)qemu-system-/\1exec qemu-system-/')
 
 echo -e "${CYAN}[+] QEMU Command:${NC}"
 echo -e "${YELLOW}${MODIFIED_STARTUP}${NC}"
 
+QEMU_PID=""
+SERIAL_PID=""
+
+apply_vnc_password() {
+    local pw=""
+    if [ -s /home/container/vnc_raw_passwd.txt ]; then
+        pw=$(head -n 1 /home/container/vnc_raw_passwd.txt | tr -d '\r\n')
+    elif [ -s /home/container/qemu_cmd.txt ]; then
+        pw=$(sed -n '2p' /home/container/qemu_cmd.txt | tr -d '\r\n')
+    fi
+    if [ -z "$pw" ]; then
+        pw="${VNC_PASSWORD:-${ROOT_PASSWORD:-123456}}"
+    fi
+
+    local escaped_pw="${pw//\\/\\\\}"
+    escaped_pw="${escaped_pw//\"/\\\"}"
+
+    for _ in $(seq 1 50); do
+        if nc -z 127.0.0.1 "${MONITOR_PORT}" 2>/dev/null; then
+            printf 'set_password vnc "%s"\n' "${escaped_pw}" | nc -N -w 2 127.0.0.1 "${MONITOR_PORT}" >/dev/null 2>&1 \
+                || printf 'set_password vnc "%s"\n' "${escaped_pw}" | nc -w 1 127.0.0.1 "${MONITOR_PORT}" >/dev/null 2>&1
+            return 0
+        fi
+        sleep 0.2
+    done
+    echo -e "${YELLOW}[!] Timed out waiting for QEMU control monitor to set VNC password.${NC}"
+}
+
+stream_serial_readonly() {
+    for _ in $(seq 1 50); do
+        if nc -z 127.0.0.1 "${SERIAL_PORT}" 2>/dev/null; then
+            break
+        fi
+        kill -0 "${QEMU_PID}" 2>/dev/null || return 0
+        sleep 0.2
+    done
+
+    echo -e "${GREEN}[+] Serial Port connected (view-only, port ${SERIAL_PORT})...${NC}"
+    while kill -0 "${QEMU_PID}" 2>/dev/null; do
+        # -d detaches nc from stdin so container input NEVER enters guest serial console.
+        nc -d 127.0.0.1 "${SERIAL_PORT}" < /dev/null 2>/dev/null || true
+        kill -0 "${QEMU_PID}" 2>/dev/null || break
+        sleep 1
+    done
+}
+
+run_qemu_cmd() {
+    local cmd="$1"
+    cmd="${cmd%$'\r'}"
+    cmd="${cmd#"${cmd%%[![:space:]]*}"}"
+    cmd="${cmd%"${cmd##*[![:space:]]}"}"
+    [ -z "$cmd" ] && return 0
+
+    echo -e "${CYAN}[qemu-cmd] > ${cmd}${NC}"
+    if ! nc -z 127.0.0.1 "${CMD_MONITOR_PORT}" 2>/dev/null; then
+        echo -e "${YELLOW}[!] QEMU monitor not ready yet.${NC}"
+        return 1
+    fi
+
+    local raw_out clean_out
+    raw_out=$(printf '%s\n' "${cmd}" | nc -N -w 2 127.0.0.1 "${CMD_MONITOR_PORT}" 2>&1 || true)
+    clean_out=$(printf '%s\n' "${raw_out}" \
+        | tr -d '\r' \
+        | sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' \
+        | grep -vE '^(QEMU [0-9]+\.[0-9]+.*monitor|\(qemu\)|$)' \
+        || true)
+    if [ -n "${clean_out}" ]; then
+        printf '%s\n' "${clean_out}"
+    fi
+}
+
+cleanup_helpers() {
+    [ -n "${SERIAL_PID}" ] && kill "${SERIAL_PID}" 2>/dev/null || true
+}
+
 echo -e "${GREEN}[+] Starting vm in background...${NC}"
-eval ${MODIFIED_STARTUP} &
+eval "${MODIFIED_STARTUP}" < /dev/null &
 QEMU_PID=$!
 
+apply_vnc_password < /dev/null &
+stream_serial_readonly < /dev/null &
+SERIAL_PID=$!
+
 shutdown_vm() {
-    echo -e "\n${YELLOW}[!] Received stop signal. waiting vm...${NC}"
-    
+    echo -e "\n${YELLOW}[!] Received stop signal. Waiting for VM...${NC}"
+
     if command -v nc &> /dev/null; then
-        echo -e "system_powerdown" | nc 127.0.0.1 ${MONITOR_PORT} 2>/dev/null
+        printf 'system_powerdown\n' | nc -N -w 1 127.0.0.1 "${MONITOR_PORT}" >/dev/null 2>&1 \
+            || printf 'system_powerdown\n' | nc -w 1 127.0.0.1 "${MONITOR_PORT}" >/dev/null 2>&1 || true
     fi
-    
+
     echo -e "${GREEN}[+] Waiting for VM to gracefully shutdown...${NC}"
     local count=0
-    while kill -0 $QEMU_PID 2>/dev/null; do
+    while kill -0 "$QEMU_PID" 2>/dev/null; do
         sleep 2
         count=$((count + 2))
-        if [ $count -ge 30 ]; then
+        if [ "$count" -ge 30 ]; then
             echo -e "${RED}[!] Shutdown timeout. Forcing stop...${NC}"
-            kill -KILL $QEMU_PID 2>/dev/null
+            kill -KILL "$QEMU_PID" 2>/dev/null || true
             break
         fi
     done
+    cleanup_helpers
     echo -e "${GREEN}[+] Container stopped safely.${NC}"
     exit 0
 }
 
 reboot_vm() {
     echo -e "\n${CYAN}[!] Received reboot signal (SIGHUP). Sending system_reset to QEMU Monitor...${NC}"
-    
+
     if command -v nc &> /dev/null; then
-        echo -e "system_reset" | nc 127.0.0.1 ${MONITOR_PORT} 2>/dev/null
+        printf 'system_reset\n' | nc -N -w 1 127.0.0.1 "${MONITOR_PORT}" >/dev/null 2>&1 \
+            || printf 'system_reset\n' | nc -w 1 127.0.0.1 "${MONITOR_PORT}" >/dev/null 2>&1 || true
     fi
-    
+
     echo -e "${GREEN}[+] VM reset command sent successfully.${NC}"
 }
 
 trap shutdown_vm SIGTERM SIGINT
+trap reboot_vm SIGHUP
 
-wait $QEMU_PID 2>/dev/null
+echo -e "${GREEN}[+] QEMU Monitor Console ready (serial output is view-only; typed commands run on QEMU monitor).${NC}"
+
+# Read console commands line-by-line without blocking SIGTERM/SIGHUP traps or passing stdin to guest serial.
+while kill -0 "$QEMU_PID" 2>/dev/null; do
+    if IFS= read -r -t 1 cmd; then
+        run_qemu_cmd "$cmd" || true
+    else
+        read_rc=$?
+        # read -t timeout in bash returns >128 (142); anything <=128 means stdin reached EOF.
+        if [ "$read_rc" -le 128 ]; then
+            break
+        fi
+    fi
+done
+
+RC=0
+while true; do
+    wait "$QEMU_PID" 2>/dev/null
+    RC=$?
+    kill -0 "$QEMU_PID" 2>/dev/null || break
+done
+cleanup_helpers
+exit "$RC"
