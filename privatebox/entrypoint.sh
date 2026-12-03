@@ -7,7 +7,7 @@ CYAN='\033[0;36m'
 NC='\033[0m' 
 USE_CLOUDFLARE=true
 
-echo -e "${GREEN}[+] Initializing environment..."
+echo -e "${GREEN}[+] Initializing environment...${NC}"
 
 cd /home/container
 export TMPDIR=/home/container/tmp
@@ -55,12 +55,15 @@ if [[ ! "$MODIFIED_STARTUP" =~ "-monitor" ]]; then
     MODIFIED_STARTUP="${MODIFIED_STARTUP} -monitor tcp:127.0.0.1:${MONITOR_PORT},server,nowait"
 fi
 
+echo -e "${CYAN}[+] QEMU Command:${NC}"
+echo -e "${YELLOW}${MODIFIED_STARTUP}${NC}"
+
 echo -e "${GREEN}[+] Starting vm in background...${NC}"
 eval ${MODIFIED_STARTUP} &
 QEMU_PID=$!
 
 shutdown_vm() {
-    echo -e "\n${YELLOW}[!] Received stop signal. waiting vm..."
+    echo -e "\n${YELLOW}[!] Received stop signal. waiting vm...${NC}"
     
     if command -v nc &> /dev/null; then
         echo -e "system_powerdown" | nc 127.0.0.1 ${MONITOR_PORT} 2>/dev/null
@@ -92,11 +95,5 @@ reboot_vm() {
 }
 
 trap shutdown_vm SIGTERM SIGINT
-
-sleep 3
-echo -e "${GREEN}[+] Connecting to Serial Port... (Console output active)${NC}"
-while kill -0 $QEMU_PID 2>/dev/null; do
-    nc 127.0.0.1 53211 || sleep 2
-done &
 
 wait $QEMU_PID 2>/dev/null
