@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ninja-build \
     pkg-config \
     python3 \
+    python3-venv \
     bison \
     flex \
     ca-certificates \
@@ -83,6 +84,7 @@ RUN ./configure \
     --disable-vhost-user \
     --disable-tpm \
     --disable-numa \
+    --disable-fdt \
     --disable-qom-cast-debug \
     --disable-debug-info \
     --audio-drv-list=
