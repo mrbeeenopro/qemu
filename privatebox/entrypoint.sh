@@ -5,7 +5,6 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
 NC='\033[0m'
-USE_CLOUDFLARE="${USE_CLOUDFLARE:-true}"
 
 echo -e "${GREEN}[+] Initializing environment...${NC}"
 
@@ -14,58 +13,58 @@ export TMPDIR=/home/container/tmp
 mkdir -p "$TMPDIR"
 
 VNC_PORT="${VNC_PORT:-5901}"
+NOVNC_PORT="${NOVNC_PORT:-${SERVER_PORT:-6080}}"
 MONITOR_PORT="${MONITOR_PORT:-45454}"
 CMD_MONITOR_PORT="${CMD_MONITOR_PORT:-45455}"
 
 echo -e "${GREEN}[+] Network Configuration:${NC}"
 echo -e " ↳ QEMU VNC : ${YELLOW}1 → ${VNC_PORT}${NC}"
-echo -e " ↳ noVNC Web: ${YELLOW}${SERVER_PORT}${NC}"
+echo -e " ↳ QEMU VNC WS: ${YELLOW}0.0.0.0:${NOVNC_PORT}${NC}"
 echo -e " ↳ Control  : ${YELLOW}127.0.0.1:${MONITOR_PORT}${NC}"
 echo -e " ↳ Console  : ${YELLOW}127.0.0.1:${CMD_MONITOR_PORT} (QEMU HMP)${NC}"
 
-echo -e "${GREEN}[+] Starting noVNC in the background...${NC}"
-cd /opt/novnc || exit 1
-
-./utils/websockify/run \
-  --web /opt/novnc \
-  localhost:6080 \
-  "localhost:${VNC_PORT}" > /dev/null 2>&1 < /dev/null &
-
-if [ "$USE_CLOUDFLARE" = "true" ]; then
-    echo -e "${CYAN}[+] Starting TryCloudflare Tunnel...${NC}"
-    rm -f /home/container/cloudflare.log
-    cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /home/container/cloudflare.log 2>&1 < /dev/null &
-
-    CF_URL=""
-    for _ in $(seq 1 30); do
-        CF_URL=$(grep -oE 'https://[-0-9a-z]+\.trycloudflare\.com' /home/container/cloudflare.log 2>/dev/null | head -n 1 || true)
-        [ -n "$CF_URL" ] && break
-        if grep -qE "status 429|429:" /home/container/cloudflare.log 2>/dev/null; then
-            break
-        fi
-        sleep 0.5
-    done
-    echo -e "${YELLOW}--------------------------------------------------${NC}"
-    if [ -n "$CF_URL" ]; then
-        echo -e "${GREEN}your web Tunnel is live!${NC}"
-        echo -e "${CYAN}URL: ${CF_URL}${NC}"
-    else
-        echo -e "${YELLOW}[!] TryCloudflare Tunnel URL unavailable right now (check /home/container/cloudflare.log).${NC}"
-    fi
-    echo -e "${YELLOW}--------------------------------------------------${NC}"
-fi
-
-sleep 1
-cd /home/container || exit 1
 echo -e "${GREEN}[+] Preparing QEMU Startup...${NC}"
 
 export FORWARD_PORTS="${FORWARD_PORTS//\$\{SERVER_PORT\}/$SERVER_PORT}"
 export FORWARD_PORTS="${FORWARD_PORTS//\$SERVER_PORT/$SERVER_PORT}"
 
+# Strip any TCP hostfwd rule bound to NOVNC_PORT so QEMU never conflicts with websockify.
+if [ -n "${FORWARD_PORTS}" ] && [ -n "${NOVNC_PORT}" ]; then
+    FILTERED_FORWARD_PORTS=""
+    IFS=',' read -ra _FWD_PARTS <<< "${FORWARD_PORTS}"
+    for _fwd in "${_FWD_PARTS[@]}"; do
+        _fwd="${_fwd#"${_fwd%%[![:space:]]*}"}"
+        _fwd="${_fwd%"${_fwd##*[![:space:]]}"}"
+        [ -z "${_fwd}" ] && continue
+        if [[ "${_fwd}" =~ ^hostfwd=tcp:[^:]*:${NOVNC_PORT}- ]]; then
+            echo -e "${YELLOW}[!] Skipping TCP hostfwd '${_fwd}' because port ${NOVNC_PORT} is reserved for noVNC.${NC}"
+            continue
+        fi
+        if [ -z "${FILTERED_FORWARD_PORTS}" ]; then
+            FILTERED_FORWARD_PORTS="${_fwd}"
+        else
+            FILTERED_FORWARD_PORTS="${FILTERED_FORWARD_PORTS},${_fwd}"
+        fi
+    done
+    export FORWARD_PORTS="${FILTERED_FORWARD_PORTS}"
+fi
+
 MODIFIED_STARTUP=$(printf '%s\n' "${STARTUP}" | sed -e 's/{{/${/g' -e 's/}}/}/g')
 
 # Strip `< qemu_cmd.txt` and `-monitor stdio` so serial port stays view-only and QEMU commands go cleanly to TCP monitor.
 MODIFIED_STARTUP=$(printf '%s\n' "${MODIFIED_STARTUP}" | sed -E "s/[[:space:]]*<[[:space:]]*[\"']?(\.\/)?qemu_cmd\.txt[\"']?//g; s/[[:space:]]*-monitor[[:space:]]+stdio//g")
+
+# Strip dangling comma after -netdev user,id=... or -net user when FORWARD_PORTS is empty.
+MODIFIED_STARTUP=$(printf '%s\n' "${MODIFIED_STARTUP}" | sed -E 's/(-netdev[[:space:]]+user,id=[^[:space:],]+),([[:space:]]|$)/\1\2/g; s/(-net[[:space:]]+user),([[:space:]]|$)/\1\2/g')
+
+# Ensure QEMU exposes native WebSocket VNC on NOVNC_PORT.
+if [[ "$MODIFIED_STARTUP" =~ (^|[[:space:]])-vnc[[:space:]]+([^[:space:]]+) ]]; then
+    if [[ ! "${BASH_REMATCH[2]}" =~ websocket= ]]; then
+        MODIFIED_STARTUP=$(printf '%s\n' "${MODIFIED_STARTUP}" | sed -E "s/((^|[[:space:]])-vnc[[:space:]]+[^[:space:]]+)/\1,websocket=${NOVNC_PORT}/")
+    fi
+else
+    MODIFIED_STARTUP="${MODIFIED_STARTUP} -vnc 0.0.0.0:1,websocket=${NOVNC_PORT},password=on"
+fi
 
 # Map unix monitor socket (if present) to control TCP monitor.
 MODIFIED_STARTUP="${MODIFIED_STARTUP//-monitor unix:qemu-monitor.sock,server,nowait/-monitor tcp:127.0.0.1:${MONITOR_PORT},server,nowait}"
