@@ -49,7 +49,7 @@ if [ -n "${FORWARD_PORTS}" ] && [ -n "${NOVNC_PORT}" ]; then
     export FORWARD_PORTS="${FILTERED_FORWARD_PORTS}"
 fi
 
-MODIFIED_STARTUP=$(printf '%s\n' "${STARTUP}" | sed -e 's/{{/${/g' -e 's/}}/}/g')
+MODIFIED_STARTUP=$(printf '%s\n' "${STARTUP}" | sed -E 's/\{\{([^{}]+)\}\}/${\1}/g')
 
 # Strip `< qemu_cmd.txt` and `-monitor stdio` so serial port stays view-only and QEMU commands go cleanly to TCP monitor.
 MODIFIED_STARTUP=$(printf '%s\n' "${MODIFIED_STARTUP}" | sed -E "s/[[:space:]]*<[[:space:]]*[\"']?(\.\/)?qemu_cmd\.txt[\"']?//g; s/[[:space:]]*-monitor[[:space:]]+stdio//g")
