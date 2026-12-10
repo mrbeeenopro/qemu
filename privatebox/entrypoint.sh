@@ -57,6 +57,9 @@ MODIFIED_STARTUP=$(printf '%s\n' "${MODIFIED_STARTUP}" | sed -E "s/[[:space:]]*<
 # Strip dangling comma after -netdev user,id=... or -net user when FORWARD_PORTS is empty.
 MODIFIED_STARTUP=$(printf '%s\n' "${MODIFIED_STARTUP}" | sed -E 's/(-netdev[[:space:]]+user,id=[^[:space:],]+),([[:space:]]|$)/\1\2/g; s/(-net[[:space:]]+user),([[:space:]]|$)/\1\2/g')
 
+# Always use full 256K SeaBIOS (includes VirtIO-blk/scsi, AHCI, xHCI, NVMe support).
+MODIFIED_STARTUP=$(printf '%s\n' "${MODIFIED_STARTUP}" | sed -E 's/(-bios[[:space:]]+([^[:space:]]*\/)?)bios\.bin([[:space:]]|$)/\1bios-256k.bin\3/g')
+
 # Ensure QEMU exposes native WebSocket VNC on NOVNC_PORT.
 if [[ "$MODIFIED_STARTUP" =~ (^|[[:space:]])-vnc[[:space:]]+([^[:space:]]+) ]]; then
     if [[ ! "${BASH_REMATCH[2]}" =~ websocket= ]]; then
@@ -164,6 +167,10 @@ run_qemu_cmd() {
 cleanup_helpers() {
     [ -n "${SERIAL_PID}" ] && kill "${SERIAL_PID}" 2>/dev/null || true
 }
+
+if [ -f /home/container/.lemem_stage_disk.sh ]; then
+    bash /home/container/.lemem_stage_disk.sh || exit 1
+fi
 
 echo -e "${GREEN}[+] Starting vm in background...${NC}"
 eval "${MODIFIED_STARTUP}" < /dev/null &

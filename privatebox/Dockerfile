@@ -30,6 +30,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgbm-dev \
     libegl-dev \
     libdrm-dev \
+    libcap-ng-dev \
+    libattr1-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -52,6 +54,13 @@ RUN ./configure \
     --enable-linux-io-uring \
     --enable-opengl \
     --enable-virglrenderer \
+    --enable-vhost-kernel \
+    --enable-vhost-net \
+    --enable-vhost-user \
+    --enable-vhost-crypto \
+    --enable-vhost-vdpa \
+    --enable-vhost-user-blk-server \
+    --enable-virtfs \
     --enable-tools \
     --disable-werror \
     --disable-docs \
@@ -80,8 +89,6 @@ RUN ./configure \
     --disable-zstd \
     --disable-seccomp \
     --disable-vde \
-    --disable-vhost-net \
-    --disable-vhost-user \
     --disable-tpm \
     --disable-numa \
     --disable-fdt \
@@ -93,18 +100,36 @@ RUN DESTDIR=/out ninja -C build install \
     && strip --strip-unneeded /out/usr/local/bin/qemu-system-x86_64 /out/usr/local/bin/qemu-img \
     && mkdir -p /out-firmware/qemu \
     && for f in \
-        bios.bin \
         bios-256k.bin \
+        bios-microvm.bin \
+        qboot.rom \
+        vgabios.bin \
         vgabios-stdvga.bin \
         vgabios-virtio.bin \
+        vgabios-cirrus.bin \
+        vgabios-bochs-display.bin \
+        vgabios-ramfb.bin \
+        vgabios-vmware.bin \
+        vgabios-qxl.bin \
+        vgabios-ati.bin \
         efi-virtio.rom \
+        efi-e1000.rom \
+        efi-e1000e.rom \
+        efi-rtl8139.rom \
+        efi-vmxnet3.rom \
+        pxe-virtio.rom \
+        pxe-e1000.rom \
+        pxe-rtl8139.rom \
         kvmvapic.bin \
+        linuxboot.bin \
         linuxboot_dma.bin \
-        pvh.bin \
-        pxe-virtio.rom; do \
-        [ -f "/out/usr/local/share/qemu/${f}" ] && cp -a "/out/usr/local/share/qemu/${f}" /out-firmware/qemu/; \
+        multiboot.bin \
+        multiboot_dma.bin \
+        pvh.bin; do \
+        cp -a "/out/usr/local/share/qemu/${f}" /out-firmware/qemu/; \
     done \
-    && [ -d /out/usr/local/share/qemu/keymaps ] && cp -a /out/usr/local/share/qemu/keymaps /out-firmware/qemu/
+    && ln -sf bios-256k.bin /out-firmware/qemu/bios.bin \
+    && cp -a /out/usr/local/share/qemu/keymaps /out-firmware/qemu/
 
 FROM debian:trixie-slim
 
@@ -125,6 +150,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libegl1 \
     libgl1-mesa-dri \
     libdrm2 \
+    libcap-ng0 \
+    libattr1 \
     netcat-openbsd \
     ca-certificates \
     && apt-get clean \
@@ -132,6 +159,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /out/usr/local/bin/qemu-system-x86_64 /out/usr/local/bin/qemu-img /usr/local/bin/
 COPY --from=builder /out-firmware/qemu /usr/local/share/qemu
+RUN ln -sfn /usr/local/share/qemu /usr/share/qemu \
+    && ln -sfn /usr/local/share/qemu /usr/share/seabios
 COPY --chmod=755 entrypoint.sh /entrypoint.sh
 
 RUN useradd -m -d /home/container container
