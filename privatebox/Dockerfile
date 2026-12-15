@@ -134,6 +134,8 @@ RUN DESTDIR=/out ninja -C build install \
 FROM debian:trixie-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
+ENV MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=131072
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0t64 \
