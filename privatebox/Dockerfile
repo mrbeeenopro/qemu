@@ -171,3 +171,4 @@ USER container
 WORKDIR /home/container
 
 CMD ["/bin/bash", "/entrypoint.sh"]
+# ok
