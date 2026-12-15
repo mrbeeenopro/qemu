@@ -19,21 +19,25 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
-FROM debian:trixie-slim
+#
+# LememBox Cloud-Init Lightweight Installer Image
+# Eliminates QEMU/libguestfs overhead and uses pure Cloud-Init (cidata.iso)
+#
+FROM alpine:3.21
 
-ENV DEBIAN_FRONTEND=noninteractive
+LABEL author="Mrbeenopro" maintainer="hi@mrbeenopro.com"
+LABEL description="LememBox Lightweight Cloud-Init Installer"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    genisoimage \
-    aria2 \
-    qemu-utils \
-    ca-certificates \
-    curl \
-    wget \
-    openssl && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache \
+        bash \
+        coreutils \
+        sed \
+        curl \
+        openssl \
+        aria2 \
+        qemu-img \
+        cdrkit \
+        ca-certificates
 
 WORKDIR /mnt/server
 CMD ["/bin/bash"]
-
