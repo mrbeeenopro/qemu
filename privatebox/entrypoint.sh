@@ -19,7 +19,7 @@ CMD_MONITOR_PORT="${CMD_MONITOR_PORT:-45455}"
 QMP_PORT="${QMP_PORT:-45456}"
 USE_BALLOON="${USE_BALLOON:-1}"
 BALLOON_POLL_INTERVAL="${BALLOON_POLL_INTERVAL:-5}"
-BALLOON_RECLAIM="${BALLOON_RECLAIM:-1}"
+BALLOON_RECLAIM="${BALLOON_RECLAIM:-0}"
 BALLOON_RECLAIM_INTERVAL="${BALLOON_RECLAIM_INTERVAL:-30}"
 
 echo -e "${GREEN}[+] Network Configuration:${NC}"
@@ -28,7 +28,11 @@ echo -e " ↳ QEMU VNC WS: ${YELLOW}0.0.0.0:${NOVNC_PORT}${NC}"
 echo -e " ↳ Control  : ${YELLOW}127.0.0.1:${MONITOR_PORT}${NC}"
 echo -e " ↳ Console  : ${YELLOW}127.0.0.1:${CMD_MONITOR_PORT} (QEMU HMP)${NC}"
 if [ "${USE_BALLOON}" = "1" ]; then
-    echo -e " ↳ Balloon  : ${YELLOW}virtio-balloon-pci (free-page-reporting=on, reclaim=${BALLOON_RECLAIM}, QMP 127.0.0.1:${QMP_PORT})${NC}"
+    if [ "${BALLOON_RECLAIM}" = "1" ]; then
+        echo -e " ↳ Balloon  : ${YELLOW}virtio-balloon-pci (free-page-reporting=on, reclaim=1, QMP 127.0.0.1:${QMP_PORT})${NC}"
+    else
+        echo -e " ↳ Balloon  : ${YELLOW}virtio-balloon-pci (free-page-reporting=on, reclaim=0)${NC}"
+    fi
 else
     echo -e " ↳ Balloon  : ${YELLOW}disabled${NC}"
 fi
@@ -95,6 +99,11 @@ if [[ "$MODIFIED_STARTUP" =~ -serial[[:space:]]+tcp:[^[:space:]]*:([0-9]+) ]]; t
     SERIAL_PORT="${BASH_REMATCH[1]}"
 elif [[ ! "$MODIFIED_STARTUP" =~ (^|[[:space:]])-serial([[:space:]]|$) ]]; then
     MODIFIED_STARTUP="${MODIFIED_STARTUP} -serial tcp:127.0.0.1:${SERIAL_PORT},server,nowait"
+fi
+
+# Enable KSM page deduplication (zero pages + identical guest pages) unless explicitly configured.
+if [[ "$MODIFIED_STARTUP" =~ -machine[[:space:]]+ ]] && [[ ! "$MODIFIED_STARTUP" =~ mem-merge= ]]; then
+    MODIFIED_STARTUP=$(printf '%s\n' "${MODIFIED_STARTUP}" | sed -E "s/(-machine[[:space:]]+[^[:space:]\"']+)/\1,mem-merge=on/g")
 fi
 
 # Enable periodic qcow2 L2 metadata cache cleanup so idle disk cache returns to host.
@@ -263,6 +272,8 @@ balloon_reclaim_loop() {
     sleep_watching_qemu 30 || return 0
 
     local backoff_mult=1
+    local features_checked=0
+    local failed_pulses=0
     local interval="${BALLOON_RECLAIM_INTERVAL}"
     case "$interval" in ''|*[!0-9]*) interval=30 ;; esac
     [ "$interval" -lt 5 ] && interval=5
@@ -277,6 +288,16 @@ balloon_reclaim_loop() {
             actual_bytes=$(json_u64 "actual" "$stats_resp")
 
             if [ -n "$last_update" ] && [ "$last_update" -gt 0 ] && [ -n "$actual_bytes" ] && [ "$actual_bytes" -gt 0 ]; then
+                if [ "$features_checked" -eq 0 ]; then
+                    local virtio_resp guest_features
+                    virtio_resp=$(qmp_call '{"execute":"x-query-virtio-status","arguments":{"path":"/machine/peripheral/balloon0/virtio-backend"}}')
+                    guest_features=$(printf '%s\n' "$virtio_resp" | sed -nE 's/.*"guest-features":[[:space:]]*\{([^}]*)\}.*/\1/p' | head -n 1)
+                    features_checked=1
+                    if printf '%s\n' "$guest_features" | grep -q 'VIRTIO_BALLOON_F_REPORTING'; then
+                        return 0
+                    fi
+                fi
+
                 actual_mb=$(( actual_bytes / 1048576 ))
                 if [ "$actual_mb" -ge $(( max_ram_mb - 16 )) ]; then
                     avail_bytes=$(json_u64 "stat-available-memory" "$stats_resp")
@@ -312,12 +333,17 @@ balloon_reclaim_loop() {
                             # Always restore guest visible capacity; freed pages stay unmapped on host until touched.
                             qmp_call "{\"execute\":\"balloon\",\"arguments\":{\"value\":${max_ram_bytes}}}" >/dev/null
 
-                            sleep_watching_qemu 2 || return 0
+                            sleep_watching_qemu 12 || return 0
                             local rss_after
                             rss_after=$(qemu_rss_mb)
-                            if [ "$rss_after" -lt $(( rss_mb - 32 )) ]; then
+                            if [ "$rss_after" -lt $(( rss_mb - 64 )) ]; then
                                 backoff_mult=1
+                                failed_pulses=0
                             else
+                                failed_pulses=$(( failed_pulses + 1 ))
+                                if [ "$failed_pulses" -ge 3 ]; then
+                                    return 0
+                                fi
                                 backoff_mult=$(( backoff_mult * 2 ))
                                 [ "$backoff_mult" -gt 10 ] && backoff_mult=10
                             fi
