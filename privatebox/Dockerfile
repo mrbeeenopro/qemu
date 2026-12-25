@@ -1,4 +1,4 @@
-ARG QEMU_VERSION=10.2.4
+ARG QEMU_VERSION=11.2.0
 
 FROM debian:trixie-slim AS builder
 
